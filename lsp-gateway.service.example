@@ -1,0 +1,17 @@
+# Example unit. Copy it to /etc/systemd/system/lsp-gateway.service and adjust the paths.
+# The gateway listens on 127.0.0.1 only; put a reverse proxy in front (see nginx.example.conf).
+# Settings go in the environment file (see gateway.env.example); the sandbox drop-in is
+# gateway-sandbox.conf.
+[Unit]
+Description=Fiber LSP gateway (the tenant-facing HTTP front of the LSP node)
+After=network-online.target fnn-lsp.service
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/lsp-gateway/gateway.env
+ExecStart=/usr/bin/python3 /opt/lsp-gateway/gateway.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
