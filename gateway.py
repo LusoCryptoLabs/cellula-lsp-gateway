@@ -3677,9 +3677,9 @@ class Handler(BaseHTTPRequestHandler):
                     tokens_[name] = {'room': room, 'opening_fee': tfee, 'spend_max': token_spend_max(name), 'held': held,
                                      'channels_left': left_t, 'decimals': tk['decimals'], 'script': token_script(name),
                                      'cell_dep': tk.get('cell_dep'), 'link_most': link_most(name),
-                                     'can_open': (left is None or left > 0) and (left_t is None or left_t > 0)
+                                     'can_open': MAX_TENANTS > 0 and (left is None or left > 0) and (left_t is None or left_t > 0)
                                      and tfee is not None and 'code' not in mine}
-                return self.reply(200, {'channels_left': left, 'can_open': (left is None or left > 0) and not full and 'code' not in mine,
+                return self.reply(200, {'channels_left': left, 'can_open': MAX_TENANTS > 0 and (left is None or left > 0) and not full and 'code' not in mine,
                                         'checked': capacity['checked'], 'opening': now_, 'waiting': line_,
                                         'opening_fee': fee,
                                         'room': max(0, per_page - LSP_RESERVE) if per_page else None,
@@ -4202,7 +4202,9 @@ class Handler(BaseHTTPRequestHandler):
                     full = tenants_counted(live, now) >= MAX_TENANTS
                     fine = full or client is None or allowed(registering, client, REGISTER_PER_CLIENT, now, REGISTER_WINDOW)
                 if full:
-                    return self.reply(200, {'jsonrpc': '2.0', 'id': body.get('id'), 'error': {'code': -1, 'message': 'the trial LSP is full'}})
+                    # MAX_TENANTS=0 is an LSP not yet open to wallets, not a full one.
+                    why = 'this LSP is not open to new wallets yet' if MAX_TENANTS <= 0 else 'the trial LSP is full'
+                    return self.reply(200, {'jsonrpc': '2.0', 'id': body.get('id'), 'error': {'code': -1, 'message': why}})
                 if not fine:
                     return self.reply(200, {'jsonrpc': '2.0', 'id': body.get('id'), 'error': {'code': -1, 'message': 'too many new channels from here: try again in a few minutes'}})
             r = lsp(body, OPERATOR)
