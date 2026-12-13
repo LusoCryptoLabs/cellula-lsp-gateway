@@ -3683,6 +3683,9 @@ class Handler(BaseHTTPRequestHandler):
                                         'checked': capacity['checked'], 'opening': now_, 'waiting': line_,
                                         'opening_fee': fee,
                                         'room': max(0, per_page - LSP_RESERVE) if per_page else None,
+                                        # all the LSP puts in a CKB channel, its reserve too: a wallet
+                                        # whose lock counts the whole channel as leaving it needs this
+                                        'side': per_page or None,
                                         **({'room_usd': ROOM_USD} if ROOM_USD > 0 else {}),
                                         'outside_most': outside_most_now(),
                                         **({'opening_fee_usd': OPENING_FEE_USD} if OPENING_FEE_USD > 0 else {}),
