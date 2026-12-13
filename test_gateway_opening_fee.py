@@ -137,8 +137,8 @@ g.FREE_ROOM_SHARE = 0.5
 body, reached = rpc('open_tenant_channel')
 check(body.get('error', {}).get('code') == -32007 and not reached, 'past the cap: refused before the LSP is asked')
 cap = http('/lsp/capacity', None, None)[1]
-check(cap['can_open'] is False and cap['free_room_full'] is True and cap['opening_fee'] == 500 * CKB and cap['room'] == 1000 * CKB,
-      '/capacity says it, with the fee and the room')
+check(cap['can_open'] is False and cap['free_room_full'] is True and cap['opening_fee'] == 500 * CKB and cap['room'] == 1000 * CKB
+      and cap['side'] == 1100 * CKB, '/capacity says it, with the fee, the room and all the LSP puts in')
 g.capacity['free'] = 10000 * CKB
 check(rpc('open_tenant_channel')[1], 'with more free cells, under the cap: the opening goes on')
 

@@ -168,7 +168,7 @@ g.RENEW = 0
 paid(A, W)
 days(800)
 HELLO_KEYS = ['runtime_status', 'tenant_id', 'backup_version', 'fee_due', 'idle_close_at']
-CAPACITY_KEYS = ['channels_left', 'can_open', 'checked', 'opening', 'waiting', 'opening_fee', 'room', 'outside_most', 'free_room_full',
+CAPACITY_KEYS = ['channels_left', 'can_open', 'checked', 'opening', 'waiting', 'opening_fee', 'room', 'side', 'outside_most', 'free_room_full',
                  'wallet_open', 'wallet_most']
 check(list(hello(A)) == HELLO_KEYS, 'off: hello says what it said before, no key more')
 check(list(capacity(W)) == CAPACITY_KEYS and capacity(W)['opening_fee'] == 0, 'off: /capacity too, and a wallet that paid opens free for ever')
