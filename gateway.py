@@ -300,6 +300,19 @@ FEE_INVOICE_SECONDS = 86400
 FEE_CHECK_SECONDS = 2
 # What waits for the fee: asking to be paid, and paying anything but the fee.
 FEE_GATED = {'new_invoice', 'send_payment'}
+# The opening fee in the funding (OPENING_FEE_IN_FUNDING=1): an opening of a CKB channel whose wallet
+# owes the fee pays it in the funding transaction itself, an output of that many shannons to the LSP's
+# own lock right after the funding cell and any cells given back (fnn's funding_fee_output), so a
+# channel opens with its fee or not at all. /lsp/capacity says that lock (`opening_fee_lock`). An
+# opening that owes the fee and does not pay it so, or pays another amount (neither the fee now nor
+# one said to that wallet in the last FEE_QUOTE_SECONDS) or to another lock, is refused before the LSP
+# builds anything; one that owes nothing may not pay it. The funding the LSP built is checked again
+# before it goes back, and the fee counts as paid once that funding is on chain with the output.
+# Token channels pay their fee in the token, as before. Off by default.
+FEE_IN_FUNDING = os.environ.get('OPENING_FEE_IN_FUNDING', '').lower() in ('1', 'true', 'on', 'yes')
+FEE_QUOTE_SECONDS = 3600
+fee_quotes = {}  # wallet -> {fee: when it was said at /lsp/capacity (monotonic)}
+fee_lock_seen = {'lock': None}
 # The LSP's own reserve in each channel, part of its auto-accept amount but no room to receive:
 # 100 CKB with the full payment hash layout (58-byte commitment args), 99 with the legacy one.
 # The larger covers both: on a legacy channel the room is said one CKB short.
@@ -2004,17 +2017,26 @@ def token_refusal(t, body):
     return None
 
 
-def fee_owed(t, wallet=None, token=None, token_fee_units=None):
+def fee_owed(t, wallet=None, token=None, token_fee_units=None, in_funding=None):
     """Record that `t` owes the opening fee, once an opening of it is funded while a fee is asked.
     A tenant that opened before the fee owes nothing, and none owes it twice. `wallet`, the one
     the opening was funded from, finds whether it paid the fee before (fee_waiver). A channel of
-    `token` owes it in that token, `token_fee_units` as priced at its opening."""
+    `token` owes it in that token, `token_fee_units` as priced at its opening. `in_funding`, the fee
+    paid in the funding (OPENING_FEE_IN_FUNDING): {'fee', 'tx', 'index', 'lock'}, paid once that funding
+    is on chain (fee_in_funding_check), never by an invoice."""
     if not fee_on():
         return
     fee = opening_fee_now()
     kind = {}
     with lock:
         if t in fees:
+            return
+        if in_funding:
+            fees[t] = {'fee': in_funding['fee'], 'since': int(time.time()), 'paid': None, 'wallet': wallet,
+                       'in_funding': {k: in_funding[k] for k in ('tx', 'index', 'lock')},
+                       **({'kind': 'renewal'} if wallet and renew_lapsed(wallet) else {})}
+            fees_save()
+            log('opening fee in its funding', t[:12], in_funding['fee'] / 10**8, 'CKB', in_funding['tx'][:12])
             return
         if wallet and renew_lapsed(wallet):
             # Its cover ran out (OPENING_FEE_RENEW_DAYS): this opening owes the renewal as its fee,
@@ -2052,7 +2074,12 @@ def fee_waiver(t):
 
 def opens_free_after(wallet, t=None):
     """The tenant of `wallet`, other than `t`, whose paid fee lets every later opening of it in for
-    free (fee_waiver's rule): the first one recorded. None when the wallet never paid it."""
+    free (fee_waiver's rule): the first one recorded. None when the wallet never paid it. A fee paid in
+    a funding counts once that funding is on chain (fee_in_funding_check)."""
+    with lock:
+        pending = [u for u, f in fees.items() if u != t and f.get('wallet') == wallet and f.get('in_funding') and not f.get('paid')]
+    for u in pending:
+        fee_in_funding_check(u)
     with lock:
         if renew_lapsed(wallet):
             return None
@@ -2076,7 +2103,7 @@ def fee_waive(t):
     one made may be paid. True when waived."""
     with lock:
         e = fees.get(t)
-        if not e or e.get('paid') or e.get('hash'):
+        if not e or e.get('paid') or e.get('hash') or e.get('in_funding'):
             return False
     u = fee_waiver(t)
     if not u:
@@ -2094,6 +2121,13 @@ def fee_due(t):
     """What `t` still owes, in shannons: 0 once paid, or when it owes nothing. Its invoice is asked
     about at most every FEE_CHECK_SECONDS."""
     if fee_waive(t):
+        return 0
+    with lock:
+        e = fees.get(t)
+        pending = bool(e and e.get('in_funding') and not e.get('paid'))
+    if pending:
+        # Paid in its funding: nothing to pay by an invoice, whether that funding is on chain yet or not.
+        fee_in_funding_check(t)
         return 0
     with lock:
         e = fees.get(t)
@@ -2178,6 +2212,163 @@ def fee_refusal(t, method, body):
     return {'jsonrpc': '2.0', 'id': body.get('id'),
             'error': {'code': -32006, 'message': f'the opening fee is not paid yet: {owed}, paid first',
                       'data': {'fee_due': due, **said}}}
+
+
+def fee_lock():
+    """The LSP's own lock, its node's default_funding_lock_script as JSON-RPC writes a script, where the
+    fee in a funding goes; None when the node does not say. Asked until it says."""
+    if fee_lock_seen['lock'] is None:
+        try:
+            lock_ = operator('node_info', {}).get('default_funding_lock_script')
+            if isinstance(lock_, dict) and all(isinstance(lock_.get(k), str) for k in ('code_hash', 'hash_type', 'args')):
+                fee_lock_seen['lock'] = {k: lock_[k].lower() for k in ('code_hash', 'hash_type', 'args')}
+        except Exception as e:
+            log('the LSP lock is unknown', str(e)[:120])
+    return fee_lock_seen['lock']
+
+
+def same_script(a, b):
+    """Whether two scripts as JSON-RPC writes them are the same one."""
+    return (isinstance(a, dict) and isinstance(b, dict)
+            and all(str(a.get(k, '')).lower() == str(b.get(k, '')).lower() for k in ('code_hash', 'hash_type', 'args')))
+
+
+def fee_quoted(wallet, fee):
+    """Keep that `fee` was said to `wallet` now, so an opening that pays it soon after is taken even if
+    the price stepped meanwhile (FEE_QUOTE_SECONDS)."""
+    if not (FEE_IN_FUNDING and wallet and fee > 0):
+        return
+    now = time.monotonic()
+    with lock:
+        said = fee_quotes.setdefault(wallet, {})
+        said[fee] = now
+        for f in [f for f, at in said.items() if now - at > FEE_QUOTE_SECONDS]:
+            del said[f]
+        if len(fee_quotes) > 10000:
+            for w in [w for w, d in fee_quotes.items() if all(now - at > FEE_QUOTE_SECONDS for at in d.values())]:
+                del fee_quotes[w]
+
+
+def opening_fee_output(body):
+    """The funding_fee_output an opening asks for: (lock, capacity in shannons), None when it asks
+    none, or False when it is not one."""
+    params = body.get('params')
+    first = params[0] if isinstance(params, list) and params and isinstance(params[0], dict) else {}
+    out = first.get('funding_fee_output')
+    if out is None:
+        return None
+    try:
+        lock_, capacity_ = out['lock'], int(out['capacity'], 16)
+        if not isinstance(lock_, dict) or capacity_ <= 0:
+            return False
+        return lock_, capacity_
+    except Exception:
+        return False
+
+
+def fee_index(body):
+    """Where the fee output sits in the funding fnn builds: right after the funding cell and the cells
+    the opening names to give back."""
+    params = body.get('params')
+    first = params[0] if isinstance(params, list) and params and isinstance(params[0], dict) else {}
+    back = first.get('funding_lock_returned_cells') or []
+    return 1 + (len(back) if isinstance(back, list) else 0)
+
+
+def ckb_said(shannons):
+    """Shannons as CKB, to the last shannon, with no trailing zeros."""
+    return f'{shannons / 10**8:.8f}'.rstrip('0').rstrip('.')
+
+
+def fee_in_funding_refusal(t, body):
+    """The answer to an opening that does not pay its fee in its funding as it must
+    (OPENING_FEE_IN_FUNDING), or None when it may go on. Token openings pay as before."""
+    out = opening_fee_output(body)
+    if not FEE_IN_FUNDING or not fee_on():
+        if out is None:
+            return None
+        why = 'this LSP takes no opening fee in the funding'
+    elif opening_token(body) is not None:
+        if out is None:
+            return None
+        why = 'a token opening pays its fee in the token, not in the funding'
+    else:
+        wallet = opening_wallet(body)
+        owed = opening_fee_for(wallet) if wallet else opening_fee_now()
+        if owed <= 0:
+            if out is None:
+                return None
+            why = 'this wallet owes no opening fee here'
+        elif out is None or out is False:
+            why = f'this opening pays its fee of {ckb_said(owed)} CKB in its funding (funding_fee_output); update the app'
+        else:
+            lock_, capacity_ = out
+            now = time.monotonic()
+            with lock:
+                said = {f for f, at in (fee_quotes.get(wallet) or {}).items() if now - at <= FEE_QUOTE_SECONDS}
+            lsp_lock = fee_lock()
+            if lsp_lock is None:
+                why = "the LSP's lock cannot be read just now, so nothing was built; try again later"
+            elif not same_script(lock_, lsp_lock):
+                why = "the opening fee goes to a lock that is not the LSP's"
+            elif capacity_ != owed and capacity_ not in said:
+                why = f'the opening fee is {ckb_said(owed)} CKB now, not {ckb_said(capacity_)}; ask the terms again'
+            else:
+                return None
+    log('opening refused,', why, t[:12])
+    return {'jsonrpc': '2.0', 'id': body.get('id'),
+            'error': {'code': -32014, 'message': f'opening_fee_in_funding: {why}',
+                      'data': {'opening_fee_lock': fee_lock()} if FEE_IN_FUNDING else {}}}
+
+
+def fee_output_built(body, answer):
+    """Whether the funding the LSP built for an opening that pays its fee in it holds that output where
+    it was asked: the lock, the capacity, no type, no data. True when the opening asks none."""
+    out = opening_fee_output(body)
+    if not out:
+        return out is None
+    lock_, capacity_ = out
+    try:
+        tx = answer['result']['unsigned_funding_tx']
+        at = fee_index(body)
+        o, data = tx['outputs'][at], tx['outputs_data'][at]
+        return (same_script(o['lock'], lock_) and int(o['capacity'], 16) == capacity_
+                and not o.get('type') and data in ('0x', ''))
+    except Exception:
+        return False
+
+
+def fee_in_funding_check(t):
+    """Called with the lock not held. `t`'s fee paid in its funding (fee_owed, `in_funding`) counts as
+    paid once that funding is on chain with the output as built; asked at most every FEE_CHECK_SECONDS.
+    True once paid."""
+    with lock:
+        e = fees.get(t)
+        if not e or e.get('paid') or not e.get('in_funding'):
+            return bool(e and e.get('paid'))
+        f = e['in_funding']
+        if time.monotonic() - fee_checked.get(t, -FEE_CHECK_SECONDS) < FEE_CHECK_SECONDS:
+            return False
+        fee_checked[t] = time.monotonic()
+    try:
+        r = ckb_call('get_transaction', [f['tx']])
+        if ((r or {}).get('tx_status') or {}).get('status') != 'committed':
+            return False
+        o = r['transaction']['outputs'][f['index']]
+        if not (same_script(o['lock'], f['lock']) and int(o['capacity'], 16) == e['fee'] and not o.get('type')):
+            log('opening fee output not as built', t[:12], f['tx'][:12])
+            return False
+    except Exception as ex:
+        log('fee check failed', t[:12], str(ex)[:120])
+        return False
+    with lock:
+        before = renew_cover(e['wallet']) if renew_on() and e.get('wallet') else None
+        e['paid'] = int(time.time())
+        fees_save()
+    log('opening fee paid in its funding', t[:12], f['tx'][:12])
+    if before is not None:
+        renew_settle(e['wallet'], e['paid'], e['fee'], before=before, by=t)
+    return True
 
 
 def renewals_save():
@@ -2668,8 +2859,10 @@ def wallet_answered(t, body, answer):
         funded = None
     # A token channel's fee is priced as it opens, and paid in the token (fee_owed).
     name = opening_token(body) or None
+    out = opening_fee_output(body)
     wallet_opened[t] = {'key': asked[0], 'channel': result.get('channel_id'), 'funded': funded, 'at': int(time.time()),
-                        **({'token': name, 'token_fee': token_fee(name)} if name else {})}
+                        **({'token': name, 'token_fee': token_fee(name)} if name else {}),
+                        **({'fee_out': {'fee': out[1], 'index': fee_index(body), 'lock': out[0]}} if out else {})}
     wallets_save()
 
 
@@ -3654,6 +3847,7 @@ class Handler(BaseHTTPRequestHandler):
                     fee = opening_fee_for(wallet)
                     with lock:
                         renewing = renew_lapsed(wallet)
+                    fee_quoted(wallet, fee)
                 # And whether that wallet may open one more (WALLET_CAP), so a page says it before the
                 # tap: `wallet_open` (None when the LSP did not say), and at the cap `code` with what
                 # the refusal says (wallet_said).
@@ -3683,6 +3877,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {'channels_left': left, 'can_open': MAX_TENANTS > 0 and (left is None or left > 0) and not full and 'code' not in mine,
                                         'checked': capacity['checked'], 'opening': now_, 'waiting': line_,
                                         'opening_fee': fee,
+                                        **({'opening_fee_lock': fee_lock()} if FEE_IN_FUNDING and fee_on() and fee_lock() else {}),
                                         'room': max(0, per_page - LSP_RESERVE) if per_page else None,
                                         # all the LSP puts in a CKB channel, its reserve too: a wallet
                                         # whose lock counts the whole channel as leaving it needs this
@@ -4246,6 +4441,10 @@ class Handler(BaseHTTPRequestHandler):
         capped = wallet_refusal(t, body) if method == 'open_tenant_channel' else None
         if capped:
             return self.reply(200, capped)
+        # Its fee in its funding, as asked (OPENING_FEE_IN_FUNDING), before the LSP builds anything.
+        refused = fee_in_funding_refusal(t, body) if method == 'open_tenant_channel' else None
+        if refused:
+            return self.reply(200, refused)
         # An opening waits its turn below instead.
         if method != 'open_tenant_channel' and not may_wake(t):
             return self.reply(200, {'jsonrpc': '2.0', 'id': body.get('id'), 'error': {'code': -32004, 'message': 'busy: no room for another channel being set up; ask again in a few seconds'}})
@@ -4269,6 +4468,11 @@ class Handler(BaseHTTPRequestHandler):
                     answer = {'jsonrpc': '2.0', 'id': body.get('id'), 'error': {'code': -32013, 'message': 'room_unknown: the LSP cannot fund this opening just now, nothing was spent; try again later'}}
                 else:
                     answer = open_on_lsp(body, token)
+                    if 'result' in answer and not fee_output_built(body, answer):
+                        # The page's signer refuses it too; it is not handed back to be signed.
+                        log('opening refused, the funding built lacks the fee output asked', t[:12])
+                        answer = {'jsonrpc': '2.0', 'id': body.get('id'),
+                                  'error': {'code': -32014, 'message': 'opening_fee_in_funding: the funding the LSP built does not pay the fee as asked; nothing was spent'}}
             finally:
                 with lock:
                     opening_now.discard(t)
@@ -4305,7 +4509,14 @@ class Handler(BaseHTTPRequestHandler):
                 opened = wallet_opened.get(t) or {}
                 if opened.get('token'):
                     token_submitted[t] = (opened['token'], int(time.time()))
-            fee_owed(t, funding_wallet(body) if fee_on() else None, opened.get('token'), opened.get('token_fee'))
+            out = opened.get('fee_out')
+            in_funding = None
+            if out and fee_on():
+                tx_hash = (answer.get('result') or {}).get('funding_tx_hash')
+                in_funding = {**out, 'tx': tx_hash} if isinstance(tx_hash, str) else None
+                if in_funding is None:
+                    log('funding hash not said, fee owed as before', t[:12])
+            fee_owed(t, funding_wallet(body) if fee_on() else None, opened.get('token'), opened.get('token_fee'), in_funding)
         return self.reply(200, answer)
 
     def log_message(self, *a):

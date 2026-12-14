@@ -62,6 +62,12 @@ in CKB or in US dollars:
 - `OPENING_FEE_CKB` or `OPENING_FEE_USD`: the opening fee, owed once per wallet. A dollar fee is
   turned into CKB at the kept price, rounded up, within `OPENING_FEE_FLOOR_CKB` and
   `OPENING_FEE_CEILING_CKB`, and fixed in CKB when it is owed.
+- `OPENING_FEE_IN_FUNDING=1`: a CKB opening that owes the fee pays it in the funding transaction,
+  as an output to the node's own lock right after the funding cell (fnn `funding_fee_output`, our
+  fork). `/lsp/capacity` says that lock as `opening_fee_lock`. An opening that owes the fee and does
+  not pay it so, or pays another amount or to another lock, is refused with error -32014, nothing
+  built. The fee asked is the fee now or one said to that wallet at `/lsp/capacity` in the last hour.
+  It counts as paid once the funding is on chain with that output. Token openings pay as before.
 - `ROOM_CKB` or `ROOM_USD`: the room the node puts in each opening for the tenant. With neither
   set, the node's own auto-accept amount. When the node's `auto_accept_channel_ckb_funding_amount`
   is 0 (it funds only the tenants this gateway names), set one of them: an opening the node would
