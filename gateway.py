@@ -1748,9 +1748,10 @@ def may_wake(t):
 
 # A tenant whose channel the LSP has never known keeps a small copy here, and only for its first
 # UNFUNDED_KEEP seconds, after which the copy goes: registrations are free, and each could keep a
-# megabyte for ever. A fresh signer's state is 5 to 30 KB. Openings under way and tenants with a
-# channel, open or closed, are not limited.
-UNFUNDED_BACKUP_MAX = 64 * 1024
+# megabyte for ever. A fresh signer's state sealed was 66,580 characters on testnet (2026-12-14),
+# over the 64 KiB kept before, so a wallet whose backup goes before its first opening could not
+# open at all. Openings under way and tenants with a channel, open or closed, are not limited.
+UNFUNDED_BACKUP_MAX = 256 * 1024
 UNFUNDED_KEEP = 2 * 3600
 funded_seen = {'at': -60.0, 'funded': None}
 
